@@ -1,15 +1,17 @@
 import json
 import os
 import os.path
+import pathlib
+import sqlite3
 import stat
 from unittest.mock import MagicMock, patch
 
-from PyQt6 import QtCore, QtGui
 import pytest
+from PyQt6 import QtCore, QtGui
 
 from beeref.fileio import schema, is_bee_file
 from beeref.fileio.errors import BeeFileIOError
-from beeref.fileio.sql import SQLiteIO
+from beeref.fileio.sql import SQLiteIO, path_to_sqlite_uri
 from beeref.items import (BeeErrorItem, BeeGroupItem, BeePathItem,
                           BeePixmapItem, BeeTextItem)
 
@@ -733,3 +735,148 @@ def test_sqliteio_read_raises_error_when_file_empty(view, tmpfile):
 
     # should not create a file on reading!
     assert os.path.isfile(tmpfile) is False
+
+
+@pytest.mark.parametrize('raw_path,readonly,expected', [
+    (r'C:\Users\art\board.bee', False, 'file:///C:/Users/art/board.bee'),
+    (r'C:\Users\art\board.bee', True,
+     'file:///C:/Users/art/board.bee?mode=ro'),
+    (r'Z:\boards\board.bee', True, 'file:///Z:/boards/board.bee?mode=ro'),
+    (r'\\server\share\dir\board.bee', False,
+     'file:////server/share/dir/board.bee'),
+    (r'\\server\share\dir\board.bee', True,
+     'file:////server/share/dir/board.bee?mode=ro'),
+    ('//server/share/dir/board.bee', True,
+     'file:////server/share/dir/board.bee?mode=ro'),
+    (r'\\localhost\share\dir\board.bee', True,
+     'file:////localhost/share/dir/board.bee?mode=ro'),
+    (r'\\server\share\my #1?% dir\日本語.bee', True,
+     'file:////server/share/my%20%231%3F%25%20dir/'
+     '%E6%97%A5%E6%9C%AC%E8%AA%9E.bee?mode=ro'),
+    (r'\\?\C:\Users\art\board.bee', True,
+     'file:///C:/Users/art/board.bee?mode=ro'),
+    (r'\\?\UNC\server\share\dir\board.bee', True,
+     'file:////server/share/dir/board.bee?mode=ro'),
+])
+def test_path_to_sqlite_uri_windows_paths(raw_path, readonly, expected):
+    path = pathlib.PureWindowsPath(raw_path)
+    assert path_to_sqlite_uri(path, readonly=readonly) == expected
+
+
+@pytest.mark.parametrize('raw_path,readonly,expected', [
+    ('/mnt/nas/board.bee', False, 'file:///mnt/nas/board.bee'),
+    ('/mnt/nas/my #1?% board.bee', True,
+     'file:///mnt/nas/my%20%231%3F%25%20board.bee?mode=ro'),
+])
+def test_path_to_sqlite_uri_posix_paths(raw_path, readonly, expected):
+    path = pathlib.PurePosixPath(raw_path)
+    assert path_to_sqlite_uri(path, readonly=readonly) == expected
+
+
+def test_sqliteio_connects_with_four_slash_unc_uri():
+    unc_path = pathlib.PureWindowsPath(r'\\server\share\dir\board.bee')
+    io = SQLiteIO(unc_path, MagicMock(), readonly=True)
+    with patch('beeref.fileio.sql.sqlite3.connect') as connect_mock, \
+            patch.object(io, '_migrate'):
+        _ = io.connection
+    connect_mock.assert_called_once_with(
+        'file:////server/share/dir/board.bee?mode=ro', uri=True)
+
+
+def test_sqliteio_read_falls_back_to_local_snapshot_on_locking_error(
+        tmpfile, view):
+    item = BeeTextItem(text='from network share')
+    view.scene.addItem(item)
+    SQLiteIO(tmpfile, view.scene, create_new=True).write()
+    original_bytes = pathlib.Path(tmpfile).read_bytes()
+    view.scene.clear()
+
+    real_connect = sqlite3.connect
+    calls = []
+
+    def flaky_connect(database, *args, **kwargs):
+        calls.append(database)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError('disk I/O error')
+        return real_connect(database, *args, **kwargs)
+
+    io = SQLiteIO(tmpfile, view.scene, readonly=True)
+    with patch('beeref.fileio.sql.sqlite3.connect', side_effect=flaky_connect):
+        io.read()
+
+    view.scene.add_queued_items()
+    assert len(calls) == 2
+    assert io._using_local_snapshot is True
+    snapshot_dir = io._tmpdir.name
+    assert os.path.isdir(snapshot_dir)
+    assert len(view.scene.items()) == 1
+    assert view.scene.items()[0].toPlainText() == 'from network share'
+    assert pathlib.Path(tmpfile).read_bytes() == original_bytes
+    io._close_connection()
+    assert not os.path.exists(snapshot_dir)
+
+
+def test_sqliteio_read_snapshot_fallback_migrates_legacy_board(tmpfile, view):
+    io = SQLiteIO(tmpfile, MagicMock(), create_new=True)
+    io.ex('PRAGMA application_id=%s' % schema.LEGACY_APPLICATION_ID)
+    io.ex('PRAGMA user_version=2')
+    io.ex("""
+        CREATE TABLE items (
+          id INTEGER PRIMARY KEY,
+          type TEXT NOT NULL,
+          x REAL DEFAULT 0,
+          y REAL DEFAULT 0,
+          z REAL DEFAULT 0,
+          scale REAL DEFAULT 1,
+          rotation REAL DEFAULT 0,
+          flip INTEGER DEFAULT 1,
+          data JSON)""")
+    io.ex("""
+        CREATE TABLE sqlar (
+            name TEXT PRIMARY KEY,
+            item_id INTEGER NOT NULL UNIQUE,
+            mode INT,
+            mtime INT default current_timestamp,
+            sz INT,
+            data BLOB)""")
+    io.ex('INSERT INTO items (type, x, y, z, scale, rotation, flip, data) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          ('text', 10, 20, 0, 1, 0, 1, json.dumps({'text': 'legacy note'})))
+    io.connection.commit()
+    io._close_connection()
+    original_bytes = pathlib.Path(tmpfile).read_bytes()
+
+    real_connect = sqlite3.connect
+    failed_once = False
+
+    def flaky_connect(database, *args, **kwargs):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise sqlite3.OperationalError('database is locked')
+        return real_connect(database, *args, **kwargs)
+
+    reader = SQLiteIO(tmpfile, view.scene, readonly=True)
+    with patch('beeref.fileio.sql.sqlite3.connect', side_effect=flaky_connect):
+        reader.read()
+
+    view.scene.add_queued_items()
+    assert len(view.scene.items()) == 1
+    assert view.scene.items()[0].toPlainText() == 'legacy note'
+    assert pathlib.Path(tmpfile).read_bytes() == original_bytes
+    snapshot_dir = reader._tmpdir.name
+    reader._close_connection()
+    assert not os.path.exists(snapshot_dir)
+
+
+def test_sqliteio_read_special_characters_in_path(tmp_path, view):
+    board = tmp_path / 'my #1 % board.openref'
+    item = BeeTextItem(text='special chars')
+    view.scene.addItem(item)
+    SQLiteIO(str(board), view.scene, create_new=True).write()
+    view.scene.clear()
+
+    SQLiteIO(str(board), view.scene, readonly=True).read()
+    view.scene.add_queued_items()
+    assert len(view.scene.items()) == 1
+    assert view.scene.items()[0].toPlainText() == 'special chars'

@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import pathlib
+import shutil
 import sqlite3
 import tempfile
 
@@ -38,8 +39,49 @@ from .errors import BeeFileIOError, IMG_LOADING_ERROR_MSG
 from .schema import (SCHEMA, USER_VERSION, MIGRATIONS, APPLICATION_ID,
                      LEGACY_APPLICATION_ID)
 
-
 logger = logging.getLogger(__name__)
+
+_READONLY_SNAPSHOT_ERRORS = (
+    'disk i/o error',
+    'database is locked',
+    'locking protocol',
+)
+
+
+def _normalize_windows_extended_path(path_str):
+    if path_str[:8].upper() == '\\\\?\\UNC\\':
+        return '\\\\' + path_str[8:]
+    if (path_str.startswith('\\\\?\\')
+            and len(path_str) >= 6
+            and path_str[5] == ':'):
+        return path_str[4:]
+    return path_str
+
+
+def path_to_sqlite_uri(filename, readonly=False):
+    """Convert a filesystem path into a SQLite-compatible file URI."""
+    if (isinstance(filename, pathlib.PurePath)
+            and not isinstance(filename, pathlib.Path)):
+        raw = _normalize_windows_extended_path(str(filename))
+        path = type(filename)(raw)
+    else:
+        raw = _normalize_windows_extended_path(os.fspath(filename))
+        path = pathlib.Path(os.path.abspath(raw))
+
+    uri = path.as_uri()
+    if uri.startswith('file://') and not uri.startswith('file:///'):
+        # SQLite rejects non-empty URI authorities (such as UNC hosts from
+        # Path.as_uri()) and treats //localhost/... as a local path. Four
+        # slashes provide an empty authority with a //server/share/... path.
+        uri = f'file:////{uri[len("file://"):]}'
+    if readonly:
+        uri = f'{uri}?mode=ro'
+    return uri
+
+
+def _is_readonly_snapshot_error(error):
+    message = str(error).lower()
+    return any(marker in message for marker in _READONLY_SNAPSHOT_ERRORS)
 
 
 def is_bee_file(path):
@@ -85,6 +127,7 @@ class SQLiteIO:
         self.readonly = readonly
         self.worker = worker
         self.retry = False
+        self._using_local_snapshot = False
 
     def __del__(self):
         self._close_connection()
@@ -98,6 +141,18 @@ class SQLiteIO:
         if hasattr(self, '_tmpdir'):
             self._tmpdir.cleanup()
             delattr(self, '_tmpdir')
+        self._using_local_snapshot = False
+
+    def _open_local_snapshot(self):
+        """Copy a readonly board to a local temp directory and open it."""
+        self._close_connection()
+        self._tmpdir = tempfile.TemporaryDirectory(prefix=constants.APPNAME)
+        tmpname = os.path.join(self._tmpdir.name, 'import.openref')
+        shutil.copyfile(self.filename, tmpname)
+        self._using_local_snapshot = True
+        self._connection = sqlite3.connect(
+            path_to_sqlite_uri(tmpname, readonly=False), uri=True)
+        self._cursor = self._connection.cursor()
 
     def _establish_connection(self):
         if not os.path.exists(self.filename) and not self.readonly:
@@ -110,13 +165,26 @@ class SQLiteIO:
         if self.create_new:
             self.scene.clear_save_ids()
 
-        uri = pathlib.Path(self.filename).resolve().as_uri()
-        if self.readonly:
-            uri = f'{uri}?mode=ro'
-        self._connection = sqlite3.connect(uri, uri=True)
-        self._cursor = self.connection.cursor()
-        if not self.create_new:
-            self._migrate()
+        uri = path_to_sqlite_uri(self.filename, readonly=self.readonly)
+        try:
+            self._connection = sqlite3.connect(uri, uri=True)
+            self._cursor = self._connection.cursor()
+            if not self.create_new:
+                self._migrate()
+        except sqlite3.OperationalError as error:
+            if (self.readonly
+                    and not self._using_local_snapshot
+                    and _is_readonly_snapshot_error(error)
+                    and os.path.isfile(self.filename)):
+                logger.warning(
+                    'SQLite locking/IO error opening %s directly (%s); '
+                    'retrying via local temporary snapshot',
+                    self.filename, error)
+                self._open_local_snapshot()
+                if not self.create_new:
+                    self._migrate()
+            else:
+                raise
 
     def _migrate(self):
         """Migrate database if necessary."""
@@ -134,16 +202,21 @@ class SQLiteIO:
             logger.debug('Version ok; no migrations necessary')
             return
 
-        if self.readonly:
+        if self.readonly and not self._using_local_snapshot:
             # Import/migrate a snapshot, never the user's original board.
             self._tmpdir = tempfile.TemporaryDirectory(
                 prefix=constants.APPNAME)
             tmpname = os.path.join(self._tmpdir.name, 'import.openref')
             migrated = sqlite3.connect(tmpname)
-            self._connection.backup(migrated)
+            try:
+                self._connection.backup(migrated)
+            except Exception:
+                migrated.close()
+                raise
             self._connection.close()
             self._connection = migrated
             self._cursor = migrated.cursor()
+            self._using_local_snapshot = True
 
         self.ex('BEGIN TRANSACTION')
         for i in range(version, USER_VERSION):

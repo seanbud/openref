@@ -1,7 +1,7 @@
 import os.path
-from pathlib import Path
 import shutil
 import sqlite3
+from pathlib import Path
 from unittest.mock import MagicMock, patch, mock_open
 
 from PyQt6 import QtCore, QtGui, QtWidgets
@@ -1979,6 +1979,20 @@ def test_drop_when_url_beefile_and_scene_empty(open_mock, view):
 
     view.dropEvent(event)
     open_mock.assert_called_once_with(filename)
+
+
+@patch('beeref.view.BeeGraphicsView.open_from_file')
+def test_drop_when_unc_url_beefile_and_scene_empty(open_mock, view):
+    url = QtCore.QUrl('file://server/share/board.bee')
+    mimedata = QtCore.QMimeData()
+    mimedata.setUrls([url])
+    event = MagicMock()
+    event.mimeData.return_value = mimedata
+    event.position.return_value = QtCore.QPointF(10.0, 20.0)
+
+    view.dropEvent(event)
+    open_mock.assert_called_once_with(
+        os.path.normpath('//server/share/board.bee'))
 
 
 @patch('beeref.view.BeeGraphicsView.do_insert_images')

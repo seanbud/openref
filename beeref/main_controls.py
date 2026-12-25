@@ -14,15 +14,15 @@
 # along with BeeRef.  If not, see <https://www.gnu.org/licenses/>.
 
 import logging
+import os.path
 import sys
 
 from PyQt6 import QtCore, QtGui
 from PyQt6.QtCore import Qt
 
 from beeref import commands, widgets
-from beeref.items import BeePixmapItem
 from beeref import fileio
-
+from beeref.items import BeePixmapItem
 
 logger = logging.getLogger(__name__)
 
@@ -106,10 +106,11 @@ class MainControlsMixin:
             if not self.control_target.scene.items():
                 # Check if we have a bee file we can open directly
                 path = mimedata.urls()[0]
-                if (path.isLocalFile()
-                        and fileio.is_bee_file(path.toLocalFile())):
-                    self.control_target.open_from_file(path.toLocalFile())
-                    return
+                if path.isLocalFile():
+                    local_path = os.path.normpath(path.toLocalFile())
+                    if fileio.is_bee_file(local_path):
+                        self.control_target.open_from_file(local_path)
+                        return
             self.control_target.do_insert_images(mimedata.urls(), pos)
         elif mimedata.hasImage():
             img = QtGui.QImage(mimedata.imageData())
